@@ -93,3 +93,7 @@ When switching from `acc1` to `acc2`:
 ## License
 
 This project is licensed under the [GNU General Public License v3.0](LICENSE).
+
+---
+
+*Built with AI assistance.*
