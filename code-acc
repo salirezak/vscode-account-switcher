@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+GS_DIR="${VSCODE_GLOBAL_STORAGE:-$HOME/.config/Code/User/globalStorage}"
+ACC_DIR="$GS_DIR/accounts"
+REF_DIR="$ACC_DIR/ref"
+ACTIVE_FILE="$ACC_DIR/.active"
+DB_FILES=(state.vscdb state.vscdb.backup state.vscdb-wal state.vscdb-shm)
+RESERVED_NAMES=(list ls current use add remove rm update-ref help -h --help ref)
+
+die() {
+  printf 'Error: %s\n' "$*" >&2
+  exit 1
+}
+
+is_code_running() {
+  pgrep -u "$USER" -f '^/usr/share/code/code([[:space:]]|$)' >/dev/null 2>&1
+}
+
+validate_name() {
+  local name="$1"
+  [[ -n "$name" ]] || die "Account name cannot be empty."
+  [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || die "Invalid account name '$name'. Use letters, digits, '.', '_', or '-'."
+  local r
+  for r in "${RESERVED_NAMES[@]}"; do
+    [[ "$name" != "$r" ]] || die "'$name' is a reserved name."
+  done
+}
+
+get_active() {
+  [[ -f "$ACTIVE_FILE" ]] || die "Missing active account marker ($ACTIVE_FILE)."
+  local active
+  active="$(tr -d '[:space:]' < "$ACTIVE_FILE")"
+  [[ -n "$active" ]] || die "Active account marker is empty."
+  printf '%s' "$active"
+}
+
+account_exists() {
+  local name="$1"
+  local active
+  active="$(get_active)"
+  [[ "$name" == "$active" || -f "$ACC_DIR/$name/state.vscdb" ]]
+}
+
+move_db_files() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$dst"
+  local f
+  for f in "${DB_FILES[@]}"; do
+    if [[ -e "$src/$f" ]]; then
+      mv -f "$src/$f" "$dst/$f"
+    fi
+  done
+}
+
+copy_db_files() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$dst"
+  local f
+  for f in state.vscdb state.vscdb.backup; do
+    if [[ -e "$src/$f" ]]; then
+      cp -a "$src/$f" "$dst/$f"
+    fi
+  done
+}
+
+stop_running_code() {
+  local restart="$1"
+  if [[ "$restart" != "1" ]]; then
+    die "VS Code is currently running. Close it first, or pass --restart (-r) to close and reopen automatically."
+  fi
+  pkill -TERM -u "$USER" -f '^/usr/share/code/code([[:space:]]|$)' || true
+  local i=0
+  while is_code_running; do
+    sleep 0.2
+    i=$((i + 1))
+    if (( i >= 75 )); then
+      die "Timed out waiting for VS Code to exit. Please close it manually and retry."
+    fi
+  done
+}
+
+launch_code() {
+  nohup code >/dev/null 2>&1 &
+}
+
+cmd_list() {
+  local active
+  active="$(get_active)"
+  local names=("$active")
+  local dir base
+  for dir in "$ACC_DIR"/*/; do
+    [[ -d "$dir" ]] || continue
+    base="$(basename "$dir")"
+    [[ "$base" == "ref" || "$base" == "$active" ]] && continue
+    [[ -f "$dir/state.vscdb" ]] || continue
+    names+=("$base")
+  done
+  local sorted
+  sorted="$(printf '%s\n' "${names[@]}" | LC_ALL=C sort)"
+  while IFS= read -r base; do
+    if [[ "$base" == "$active" ]]; then
+      printf '* %s (active)\n' "$base"
+    else
+      printf '  %s\n' "$base"
+    fi
+  done <<< "$sorted"
+}
+
+cmd_use() {
+  local target=""
+  local open_after=0
+  local restart=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -o|--open) open_after=1 ;;
+      -r|--restart) restart=1 ;;
+      -*) die "Unknown option: $1" ;;
+      *)
+        [[ -z "$target" ]] || die "Unexpected argument: $1"
+        target="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "$target" ]] || die "Usage: code-acc use <account> [--open] [--restart]"
+  validate_name "$target"
+  account_exists "$target" || die "Account '$target' does not exist. Use 'code-acc add $target' to create it."
+
+  local active
+  active="$(get_active)"
+  if [[ "$target" == "$active" ]]; then
+    printf "Already on account '%s'.\n" "$target"
+    if [[ "$open_after" == "1" ]] && ! is_code_running; then
+      launch_code
+    fi
+    return 0
+  fi
+
+  local was_running=0
+  if is_code_running; then
+    was_running=1
+    stop_running_code "$restart"
+  fi
+
+  [[ -f "$GS_DIR/state.vscdb" ]] || die "Active state.vscdb missing in $GS_DIR."
+  [[ -f "$ACC_DIR/$target/state.vscdb" ]] || die "Target state.vscdb missing in $ACC_DIR/$target."
+
+  move_db_files "$GS_DIR" "$ACC_DIR/$active"
+  move_db_files "$ACC_DIR/$target" "$GS_DIR"
+  printf '%s\n' "$target" > "$ACTIVE_FILE"
+
+  printf "Switched VS Code account: %s -> %s\n" "$active" "$target"
+  if [[ "$open_after" == "1" || "$was_running" == "1" ]]; then
+    launch_code
+  fi
+}
+
+cmd_add() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: code-acc add <account>"
+  validate_name "$name"
+  ! account_exists "$name" || die "Account '$name' already exists."
+  [[ -f "$REF_DIR/state.vscdb" ]] || die "Reference template missing ($REF_DIR/state.vscdb)."
+
+  copy_db_files "$REF_DIR" "$ACC_DIR/$name"
+  printf "Created account '%s' from reference template.\n" "$name"
+}
+
+cmd_remove() {
+  local name="${1:-}"
+  [[ -n "$name" ]] || die "Usage: code-acc remove <account>"
+  validate_name "$name"
+  local active
+  active="$(get_active)"
+  [[ "$name" != "$active" ]] || die "Cannot remove active account '$name'. Switch to another account first."
+  [[ -d "$ACC_DIR/$name" ]] || die "Account '$name' does not exist."
+
+  rm -rf "$ACC_DIR/$name"
+  printf "Removed account '%s'.\n" "$name"
+}
+
+cmd_update_ref() {
+  ! is_code_running || die "Close VS Code before updating the reference template."
+  [[ -f "$GS_DIR/state.vscdb" ]] || die "Missing $GS_DIR/state.vscdb."
+  rm -f "$REF_DIR/state.vscdb" "$REF_DIR/state.vscdb.backup"
+  copy_db_files "$GS_DIR" "$REF_DIR"
+  printf "Updated reference template from current active state (%s).\n" "$(get_active)"
+}
+
+cmd_help() {
+  cat <<'EOF'
+Usage:
+  code-acc                      List accounts and show active one
+  code-acc list                 List accounts and show active one
+  code-acc current              Show active account name
+  code-acc <name> [opts]        Switch to account <name>
+  code-acc use <name> [opts]    Switch to account <name>
+  code-acc add <name>           Create a new account from state.vscdb.ref
+  code-acc remove <name>        Delete an inactive account
+  code-acc update-ref           Update reference template from current state
+
+Options for switching:
+  -o, --open                    Launch VS Code after switching
+  -r, --restart                 Gracefully close running VS Code, switch, and reopen
+EOF
+}
+
+main() {
+  [[ -d "$ACC_DIR" ]] || die "Accounts directory not initialized ($ACC_DIR)."
+  local cmd="${1:-list}"
+  case "$cmd" in
+    list|ls) cmd_list ;;
+    current) get_active; printf '\n' ;;
+    use) shift; cmd_use "$@" ;;
+    add) shift; cmd_add "$@" ;;
+    remove|rm) shift; cmd_remove "$@" ;;
+    update-ref) cmd_update_ref ;;
+    help|-h|--help) cmd_help ;;
+    *) cmd_use "$@" ;;
+  esac
+}
+
+main "$@"
